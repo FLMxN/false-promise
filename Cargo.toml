@@ -2,6 +2,7 @@
 name = "quant"
 version = "0.1.0"
 edition = "2024"
+default-run = "quant"
 
 [dependencies]
 yfinance-rs = "0.9.1"

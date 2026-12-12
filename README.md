@@ -34,6 +34,13 @@ Open-source quantitative finance research tool for NASDAQ via Yahoo Finance data
 - [Quick start](#quick-start)
   - [Run predictions](#run-predictions)
   - [Logging](#logging)
+  - [Demo agent](#demo-agent)
+    - [Backtest](#backtest)
+    - [Walk-forward](#walk-forward)
+    - [Walk-forward guard](#walk-forward-guard)
+    - [Ether mode (model on the finest candles)](#ether-mode-model-on-the-finest-candles)
+    - [Strategy mode (finest candles)](#strategy-mode-finest-candles)
+    - [Live dashboard](#live-dashboard)
 - [How it works](#how-it-works)
 - [Market data](#market-data)
   - [Ticker classification](#ticker-classification)
@@ -77,13 +84,18 @@ The Julia entry point is [`src/engine.jl`](src/engine.jl). It uses [`src/mathtoo
 
 ## Project layout
 
-- [`src/main.rs`](src/main.rs) — data fetching, feature engineering, checkpoint handling, Julia invocation, and prediction reporting.
+- [`src/lib.rs`](src/lib.rs) — shared pipeline: data fetching, feature engineering, checkpoint validation, and inference context.
+- [`src/main.rs`](src/main.rs) — command-line pipeline that discovers a model and writes a market passport.
+- [`src/bin/agent.rs`](src/bin/agent.rs) — demo agent that trades a frozen checkpoint on a simulated account.
+- [`src/paper.rs`](src/paper.rs) — paper-trading state, settlement, and cost-gate math.
+- [`src/dashboard.rs`](src/dashboard.rs) — local HTTP dashboard for the demo agent.
 - [`src/engine.jl`](src/engine.jl) — Julia model discovery and in-/out-of-sample metrics.
 - [`src/mathtools.jl`](src/mathtools.jl) and [`src/chaintools.jl`](src/chaintools.jl) — feature scaling, search configuration, scoring, and input validation.
 - [`src/diff.rs`](src/diff.rs) — local equation gradients.
 - [`src/graph.rs`](src/graph.rs) — PNG market-passport rendering.
 - `checkpoints/` — cached model results, created as the app runs.
 - `graphs/` — generated market passports, created as the app runs.
+- `demo/` — simulated accounts, trades, and equity curves, created by the demo agent.
 
 ## Requirements
 
@@ -162,6 +174,158 @@ RUST_LOG=debug cargo run -- AAPL
 
 > [!NOTE]
 > A ticker is skipped if it has fewer than **50 valid training samples** or the latest completed candle does not have a valid feature vector.
+
+### Demo agent
+
+The normal pipeline discovers a model and caches it in `checkpoints/<ticker>.json`. The demo agent freezes that checkpoint and trades it on a simulated account, cycle after cycle, every time a new candle completes:
+
+```bash
+cargo run -- AAPL                       # 1. discover (or refresh) the model
+cargo run --bin agent -- AAPL           # 2. trade the frozen model with demo money
+cargo run --bin agent -- --once NVDA    # single cycle, useful for cron-style runs
+```
+
+On Windows the wrapper does both steps and refreshes the model when it is missing:
+
+```powershell
+./scripts/demo.ps1 -Ticker AAPL
+./scripts/demo.ps1 -Ticker NQ=F -Balance 25000 -Refresh
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--model <file>` | `checkpoints/<TICKER>.json` | Checkpoint to trade |
+| `--balance <usd>` | `10000` | Starting balance of a new demo account |
+| `--poll <secs>` | candle interval ÷ 6 | History refresh period (checks for a new completed candle) |
+| `--tick <secs>` | `60` | Live price poll for mark-to-market between candles |
+| `--cycles <n>` | forever (`0`) | Number of polling cycles before stopping |
+| `--cost <rate>` | `0.0005` | Turnover cost per unit of position |
+| `--serve <port>` | off | Live dashboard on `http://127.0.0.1:<port>` |
+| `--replay <days>` | off | Backtest the last N days instead of trading live |
+| `--walkforward <days>` | off | Split history into day windows and replay each |
+| `--guard <days>` | off | Trade only while the walk-forward median stays positive |
+| `--guard-windows <n>` | `3` | How many latest windows the guard looks at |
+| `--strategy <spec>` | off | Trade 1-minute candles with a classic rule instead of a model |
+| `--ether` / `ether` | off | Trade the current model on 1-minute candles |
+| `--once` | off | One cycle and exit |
+| `--reset` | off | Drop the saved demo account |
+| `--report` | off | Print the saved account and exit |
+
+Each cycle fetches completed candles through the same Rust code the normal pipeline uses, rebuilds the 11 features, evaluates the frozen equation, and applies the same cost gate as the Julia search: a new position is only taken when the forecast incremental return exceeds `0.05%` per unit of turnover. The model is never retrained behind your back.
+
+Signals stay on the training candle, but execution does not wait for the next close. Two cadences run side by side:
+
+- `--poll` decides how often the **history** is refreshed; a new candle is only acted on when one actually closed.
+- `--tick` polls the **live price** in between, re-marks equity and drawdown, and is the price used for fills. A position change therefore happens right after the signal, and the next settlement only counts the return from the fill price to the candle close.
+
+Both requests are bounded by timeouts, so a stalled Yahoo response cannot freeze the loop; the dashboard shows a yellow status dot once an account stops updating.
+
+#### Backtest
+
+`--replay <days>` feeds the last N days of completed candles through the same frozen model and the same cost-gated decision the live agent uses. Nothing touches the saved account:
+
+```bash
+cargo run --bin agent -- --replay 7 NQ=F
+cargo run --bin agent -- --replay 30 --cost 0.001 --serve 8080 AAPL
+```
+
+```text
+── NQ=F replay · 7.0d · cost 0.050% ────────────────
+  bars      461 (7.0 days, 2026-12-04T21:45:00Z → 2026-12-11T21:45:00Z)
+  equity    $10000.00 → $10103.61 (+1.04%)
+  sharpe    1.83 (annualized, like INS/OOS)
+  max dd    3.11%
+  trades    8 · fees $34.92 · exposure 97% · final position +1.000
+```
+
+The annualization matches `aperiods` in `src/mathtools.jl`, so the replay Sharpe is directly comparable with the checkpoint's INS/OOS values. Trades land in `demo/<ticker>/replay/trades.csv`, the equity curve in `demo/<ticker>/replay/equity.csv`. With `--serve` the result is published to the dashboard as a `· replay` account, so the candles, the curve and the trade tape can be inspected without touching the live state.
+
+#### Walk-forward
+
+A single replay window is one sample, so `--walkforward <days>` splits the whole available history into non-overlapping day-sized windows and replays each from the starting balance:
+
+```bash
+cargo run --bin agent -- --walkforward 7 NQ=F
+```
+
+```text
+── NQ=F walk-forward · window 7.0d · cost 0.050% ────────────────
+  window                     bars      pnl    sharpe   max dd  trades
+  11-16T09:00 → 11-23T08:45   460   +0.42%      0.71    5.57%      22
+  11-23T09:00 → 11-30T08:45   315   +3.82%      6.86    3.74%      11
+  11-30T09:00 → 12-07T08:45   460   -1.02%     -1.92    3.83%       5
+  12-07T09:00 → 12-11T21:45   420   -0.08%      0.02    3.11%       7
+  windows 4 · profitable 2/4 · median +0.42% · mean +0.78% · mean sharpe 1.42 · worst dd 5.57% · trades 45
+```
+
+Windows follow calendar days, so weekend and holiday gaps produce shorter windows; the Sharpe average only counts windows with at least 100 bars. Per-window rows land in `demo/<ticker>/walkforward.csv`; `--serve` additionally publishes the full-period replay to the dashboard.
+
+#### Walk-forward guard
+
+`--guard <days>` makes the live agent check itself: on every history refresh it splits the samples into day-sized windows, replays them with the same cost gate, and looks at the median return of the last `--guard-windows` (default 3). If that median is not positive, the agent stops taking new positions and flattens the current one:
+
+```text
+NQ=F: walk-forward guard blocked · median -0.08% · 3 windows · out-of-sample
+```
+
+The guard prefers the out-of-sample tail (samples recorded after the checkpoint's last training bar) and only falls back to the full history — logging `· includes training data` — when that tail is too short to fill the window count. A single replay window is one sample, so this is the cheapest way to keep the agent from trading a model whose edge just died. The verdict is shown as a badge on the dashboard model card and as a line in the agent tape; changes are logged once, not every cycle.
+
+```bash
+cargo run --bin agent -- --serve 8080 --guard 7 --guard-windows 3 NQ=F
+```
+
+#### Ether mode (model on the finest candles)
+
+The keyword `ether` (or `--ether`) trades the **smallest interval Yahoo offers — 1-minute candles over 5 days** — and, on every launch, **retrains the symbolic model on exactly that window** instead of reusing the checkpoint:
+
+```bash
+cargo run --bin agent -- ether NQ=F
+cargo run --bin agent -- --ether --serve 8080 NQ=F
+```
+
+At the first refresh the agent fetches 5 days of 1-minute candles, rebuilds the 11 features and target, runs the Julia search with an explicit 1-minute annualization (`periods_per_year × minutes per training bar`), and adopts the resulting equation, feature bounds and `tanh` calibration for the rest of the process. Training takes minutes — the dashboard shows `ether · pending 1m training` until it lands, and the frozen model is written to `demo/<ticker>/ether/model.json` for inspection. Nothing from `checkpoints/<ticker>.json` is used in this mode, so no checkpoint needs to exist.
+
+6000 one-minute samples make the full 1500-iteration search slow (~20 minutes), so ether mode defaults to `--ether-iterations 400` (roughly five minutes) and accepts any budget you prefer. Julia's progress output is suppressed during the retrain to keep the agent log readable.
+
+Because 1-minute volatility is roughly an order of magnitude smaller than on the training interval, ether mode defaults `--cost` to `0.00001` (0.1 bp) unless you pass one explicitly. Accounts live in `demo/<ticker>/ether/`, `--poll` defaults to 60 s, and `--replay`/`--walkforward`/`--strategy` are rejected. The dashboard adds a `1m candles` badge to the model card.
+
+#### Strategy mode (finest candles)
+
+The agent can skip the symbolic model entirely and trade the **smallest interval Yahoo offers — 1-minute candles over 5 days** — with a classic rule:
+
+```bash
+cargo run --bin agent -- --strategy sma:20:50 --serve 8080 NQ=F
+cargo run --bin agent -- --strategy rsi:14:30:70 --once AAPL
+cargo run --bin agent -- --strategy breakout:20 --once BTC-USD
+```
+
+| Spec | Rule |
+|---|---|
+| `sma:<fast>:<slow>` | Long while SMA(fast) ≥ SMA(slow), short otherwise |
+| `rsi:<period>:<low>:<high>` | Long below `low`, short above `high`, otherwise keep the current position |
+| `breakout:<period>` | Donchian: long above the previous N highs, short below the previous N lows |
+
+Strategy mode needs no checkpoint: `--strategy` fetches 1-minute candles through the same `fetch_candles` path, derives a target position from the closed series, and feeds it through the same paper account, costs and dashboard. `--replay`, `--walkforward` and `--guard` are model-only and rejected in this mode. Accounts live in `demo/<ticker>/strategy/`, and switching the spec resets that account instead of mixing rules. The dashboard labels the card `STRATEGY`, shows the rule instead of an equation, and adds a `classic rules · 1m` badge.
+
+#### Live dashboard
+
+Pass `--serve <port>` to get a local dashboard in the browser — the same dark passport palette, refreshed every two seconds:
+
+```bash
+cargo run --bin agent -- --serve 8080 AAPL
+./scripts/demo.ps1 -Ticker AAPL -Serve 8080
+```
+
+It shows completed candles with volume, a bar tape, the account value and equity curve, the position gauge (candidate vs. applied position, so the cost gate is visible), the frozen equation with INS/OOS Sharpe badges, and the agent tape of recent decisions. The page polls `/api/state`; the server binds `127.0.0.1` only, so nothing is exposed to the network.
+
+Account state lives in `demo/<ticker>/`:
+
+- `state.json` — model snapshot, equity, position, peak equity, fees, counters.
+- `trades.csv` — one row per executed rebalance.
+- `equity.csv` — one row per completed candle.
+
+> [!NOTE]
+> The demo agent is a simulation, not a broker integration. It cannot place real orders, and it skips cycles while Yahoo Finance still reports an unfinished candle.
 
 ## How it works
 
@@ -312,7 +476,7 @@ Example of CLI output for **NQ=F** as per **25.10.2026, 13:11**:
 [2026-10-25T10:11:17Z INFO  false-promise] Pipeline complete
 ```
 
-> **Generated files:** `checkpoints/`, `graphs/`, `outputs/`, and Rust `target/` contents are ignored by Git.
+> **Generated files:** `checkpoints/`, `graphs/`, `outputs/`, `demo/`, and Rust `target/` contents are ignored by Git.
 
 ### Model cache
 

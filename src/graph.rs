@@ -12,7 +12,7 @@ const MUTED: RGBColor = RGBColor(147, 162, 184);
 const UP: RGBColor = RGBColor(56, 208, 160);
 const DOWN: RGBColor = RGBColor(255, 117, 103);
 
-pub(super) fn render_passport(
+pub fn render_passport(
     token: &str,
     bars: &[Bar],
     features: &[f64],

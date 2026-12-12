@@ -29,7 +29,7 @@ global_logger(logger)
 
 #####################################################################################################
 
-function discover(X, y, scales, asset_type)
+function discover(X, y, scales, asset_type, iterations)
     n_train = Int(round(length(y) * 0.8)) - 1
     train_X = matrix(X[begin:n_train])
     train_Y = y[begin:n_train]
@@ -41,7 +41,7 @@ function discover(X, y, scales, asset_type)
     redirect_stdout(devnull) do
         hof = equation_search(
             Xp, train_Y;
-            niterations = BUDGET,
+            niterations = iterations,
             options = build_sr_options(
                 loss_function    = make_sharpe_loss(train_scales, asset_type),
                 elementwise_loss = nothing,
@@ -49,7 +49,7 @@ function discover(X, y, scales, asset_type)
             parallelism = :multithreading,
             # elementwise_loss=nothing,
             # loss_function=make_sharpe_loss(scales[begin:Int(round(length(scales)*0.8))-1], asset_type),
-            verbosity = 1
+            verbosity = 0
         )
     end
     return hof, Xp, feature_min, feature_max
@@ -68,6 +68,11 @@ function main(io = stdin)
         :asset_type,
         Bool(get(payload, :is_crypto, false)) ? "crypto" : "stock",
     ))
+    annualization_override = get(payload, :annualization, nothing)
+    annualization = annualization_override === nothing ?
+        aperiods(asset_type) : Float64(annualization_override)
+    iterations_raw = get(payload, :iterations, nothing)
+    iterations = iterations_raw === nothing ? BUDGET : Int(iterations_raw)
 
     if mode == "debug"
         logger = WarningFilterLogger(ConsoleLogger(stderr, Logging.Debug))
@@ -85,7 +90,7 @@ function main(io = stdin)
         JSON3.write(stdout, rejected("invalid or insufficient feature/target data"))
     else
         @info "Input validated, starting discovery"
-        hof, X, fmin, fmax = discover(rows, y_scaled, scales, asset_type)
+        hof, X, fmin, fmax = discover(rows, y_scaled, scales, asset_type, iterations)
 
         best = argmin(m -> m.loss, hof.members)
         result = out_payload(hof, X, fmin, fmax)
@@ -110,7 +115,7 @@ function main(io = stdin)
             result["metrics"] = Dict(
                 "ins_sharpe" => ins_sharpe,
                 "oos_sharpe" => oos_sharpe,
-                "annualization" => aperiods(asset_type)
+                "annualization" => annualization
             )
         end
 
