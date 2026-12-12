@@ -45,6 +45,8 @@ param(
 
     [switch] $Ether,
 
+    [switch] $EtherRetrain,
+
     [string] $Model,
 
     [switch] $Refresh,
@@ -63,7 +65,7 @@ try {
     foreach ($symbol in $Ticker) {
         $checkpoint = Join-Path $root "checkpoints/$symbol.json"
         if ($Report) { continue }
-        if ($Strategy -or $Ether) { continue }
+        if ($Strategy -or $EtherRetrain) { continue }
         if ($Refresh -or -not (Test-Path $checkpoint)) {
             Write-Host "[demo] discovering model for $symbol (normal pipeline)" -ForegroundColor Cyan
             & cargo run --quiet -- $symbol
@@ -85,7 +87,8 @@ try {
     if ($Guard -gt 0) { $agentArgs.AddRange([string[]] @('--guard', $Guard)) }
     if ($GuardWindows -gt 0) { $agentArgs.AddRange([string[]] @('--guard-windows', $GuardWindows)) }
     if ($Strategy) { $agentArgs.AddRange([string[]] @('--strategy', $Strategy)) }
-    if ($Ether) { $agentArgs.Add('--ether') }
+    if ($Ether -or $EtherRetrain) { $agentArgs.Add('--ether') }
+    if ($EtherRetrain) { $agentArgs.Add('--ether-retrain') }
     if ($Model) { $agentArgs.AddRange([string[]] @('--model', $Model)) }
     if ($Reset) { $agentArgs.Add('--reset') }
     if ($Once) { $agentArgs.Add('--once') }

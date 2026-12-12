@@ -252,57 +252,61 @@ pub fn build_dataset(bars: &[Bar]) -> Dataset {
                 } else {
                     volume_history.iter().sum::<f64>() / volume_history.len() as f64
                 };
-                if finite_positive(vm) {
-                    let base = vec![
-                        (bar.close - bar.open) / bar.open,
-                        (bar.open - pc) / pc,
-                        (bar.high - bar.low) / bar.close,
-                        (bar.high - bar.open.max(bar.close)) / bar.close,
-                        (bar.open.min(bar.close) - bar.low) / bar.close,
-                        bar.volume / vm,
-                    ];
-                    if all_finite(&base) {
-                        feature_history.push_back(base.clone());
-                        if feature_history.len() > FEATURE_WINDOW {
-                            feature_history.pop_front();
+                // Crypto feeds report zero volume on many 1-minute candles; a
+                // missing average must not invalidate the whole bar, so the
+                // relative-volume feature falls back to neutral.
+                let volume_ratio = if finite_positive(vm) {
+                    bar.volume / vm
+                } else {
+                    1.0
+                };
+                let base = vec![
+                    (bar.close - bar.open) / bar.open,
+                    (bar.open - pc) / pc,
+                    (bar.high - bar.low) / bar.close,
+                    (bar.high - bar.open.max(bar.close)) / bar.close,
+                    (bar.open.min(bar.close) - bar.low) / bar.close,
+                    volume_ratio,
+                ];
+                if all_finite(&base) {
+                    feature_history.push_back(base.clone());
+                    if feature_history.len() > FEATURE_WINDOW {
+                        feature_history.pop_front();
+                    }
+                    if close_history.len() == 200 {
+                        let recent: Vec<f64> = close_history
+                            .iter()
+                            .rev()
+                            .take(FEATURE_WINDOW + 1)
+                            .copied()
+                            .collect();
+                        let rets: Vec<f64> = (0..FEATURE_WINDOW)
+                            .map(|i| (recent[i] - recent[i + 1]) / recent[i + 1])
+                            .collect();
+                        let mean = rets.iter().sum::<f64>() / FEATURE_WINDOW as f64;
+                        let sigma = (rets
+                            .iter()
+                            .map(|v| (v - mean).powi(2))
+                            .sum::<f64>()
+                            / FEATURE_WINDOW as f64)
+                            .sqrt();
+                        let mut features = base;
+                        features.extend_from_slice(&[mean, sigma]);
+                        let ma50 = close_history.iter().rev().take(50).sum::<f64>() / 50.0;
+                        let ma200 = close_history.iter().sum::<f64>() / 200.0;
+                        let hour = bar.ts.rem_euclid(86_400) as f64 / 3_600.0;
+                        features.extend_from_slice(&[
+                            bar.close / ma50 - 1.0,
+                            bar.close / ma200 - 1.0,
+                            (std::f64::consts::TAU * hour / 24.0).sin(),
+                        ]);
+                        if all_finite(&features) && sigma >= MIN_SIGMA {
+                            last_features = features.clone();
+                            last_features_ts = Some(bar.ts);
+                            pending = Some((features, bar.close, sigma));
+                        } else if !all_finite(&features) {
+                            feature_history.clear();
                         }
-                        if close_history.len() == 200 {
-                            let recent: Vec<f64> = close_history
-                                .iter()
-                                .rev()
-                                .take(FEATURE_WINDOW + 1)
-                                .copied()
-                                .collect();
-                            let rets: Vec<f64> = (0..FEATURE_WINDOW)
-                                .map(|i| (recent[i] - recent[i + 1]) / recent[i + 1])
-                                .collect();
-                            let mean = rets.iter().sum::<f64>() / FEATURE_WINDOW as f64;
-                            let sigma = (rets
-                                .iter()
-                                .map(|v| (v - mean).powi(2))
-                                .sum::<f64>()
-                                / FEATURE_WINDOW as f64)
-                                .sqrt();
-                            let mut features = base;
-                            features.extend_from_slice(&[mean, sigma]);
-                            let ma50 = close_history.iter().rev().take(50).sum::<f64>() / 50.0;
-                            let ma200 = close_history.iter().sum::<f64>() / 200.0;
-                            let hour = bar.ts.rem_euclid(86_400) as f64 / 3_600.0;
-                            features.extend_from_slice(&[
-                                bar.close / ma50 - 1.0,
-                                bar.close / ma200 - 1.0,
-                                (std::f64::consts::TAU * hour / 24.0).sin(),
-                            ]);
-                            if all_finite(&features) && sigma >= MIN_SIGMA {
-                                last_features = features.clone();
-                                last_features_ts = Some(bar.ts);
-                                pending = Some((features, bar.close, sigma));
-                            } else if !all_finite(&features) {
-                                feature_history.clear();
-                            }
-                        }
-                    } else {
-                        feature_history.clear();
                     }
                 } else {
                     feature_history.clear();
@@ -627,6 +631,19 @@ mod tests {
         assert!((d.x[0][8] - (b[199].close / ma50 - 1.0)).abs() < 1e-12);
         assert!((d.x[0][9] - (b[199].close / ma200 - 1.0)).abs() < 1e-12);
         assert!((d.x[0][10] - (std::f64::consts::TAU / 3.0).sin()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_volume_candles_still_produce_features() {
+        let mut b = bars();
+        for bar in &mut b {
+            bar.volume = 0.0;
+        }
+        let d = build_dataset(&b);
+        assert!(!d.x.is_empty());
+        assert_eq!(d.last_features_ts, Some(d.last_ts));
+        assert!(d.x.iter().flatten().all(|v| v.is_finite()));
+        assert!(d.x.iter().all(|row| (row[5] - 1.0).abs() < 1e-12));
     }
 
     #[test]

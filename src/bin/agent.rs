@@ -33,8 +33,9 @@ Options:
   --guard-windows <N>  how many latest windows the guard inspects (default 3)
   --strategy <SPEC>  trade 1-minute candles with a classic rule instead of a model
                      (sma:<fast>:<slow>, rsi:<period>:<low>:<high>, breakout:<period>)
-  --ether            trade the current model on 1-minute candles (keyword: ether)
-  --ether-iterations <N>  symbolic-regression budget for the ether retrain (default 400)
+  --ether            trade the checkpoint model on 1-minute candles (keyword: ether)
+  --ether-retrain    retrain the model on 1-minute candles before trading
+  --ether-iterations <N>  symbolic-regression budget for --ether-retrain (default 400)
   --once             run a single cycle and exit
   --reset            drop the saved demo account and start over
   --report           print the saved demo account and exit
@@ -62,6 +63,7 @@ struct Options {
     guard_windows: usize,
     strategy: Option<Strategy>,
     ether: bool,
+    ether_retrain: bool,
     ether_iterations: usize,
     once: bool,
     reset: bool,
@@ -85,6 +87,7 @@ impl Default for Options {
             guard_windows: 3,
             strategy: None,
             ether: false,
+            ether_retrain: false,
             ether_iterations: 400,
             once: false,
             reset: false,
@@ -96,6 +99,7 @@ impl Default for Options {
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options::default();
     let mut cost_explicit = false;
+    let mut iterations_explicit = false;
     let mut args = args;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| -> Result<String, String> {
@@ -183,6 +187,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
             }
             "--ether" => options.ether = true,
             "ether" if !options.ether => options.ether = true,
+            "--ether-retrain" => options.ether_retrain = true,
             "--ether-iterations" => {
                 let iterations: usize = value("--ether-iterations")?
                     .parse()
@@ -191,6 +196,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
                     return Err("--ether-iterations must be at least 1".into());
                 }
                 options.ether_iterations = iterations;
+                iterations_explicit = true;
             }
             "--once" => options.once = true,
             "--reset" => options.reset = true,
@@ -217,6 +223,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     if options.ether && (options.replay.is_some() || options.walkforward.is_some()) {
         return Err("--ether runs live on 1-minute candles; drop --replay/--walkforward".into());
+    }
+    if options.ether_retrain && !options.ether {
+        return Err("--ether-retrain requires --ether".into());
+    }
+    if iterations_explicit && !options.ether_retrain {
+        return Err("--ether-iterations only applies with --ether-retrain".into());
     }
     if options.ether && !cost_explicit {
         // One-minute volatility is roughly an order of magnitude smaller than on
@@ -260,6 +272,7 @@ struct Runner {
     cost: f64,
     strategy: Option<Strategy>,
     ether: bool,
+    ether_retrain: bool,
     ether_iterations: usize,
     ether_trained: bool,
     bars: Vec<BarView>,
@@ -331,10 +344,19 @@ impl Runner {
                     strategy_model(&label)
                 }
                 (None, true) => {
-                    info!(
-                        "{ticker}: ether mode · the model will be retrained on 1m/5d at the first refresh"
-                    );
-                    placeholder_model("ether · pending 1m training")
+                    if options.ether_retrain {
+                        info!(
+                            "{ticker}: ether mode · the model will be retrained on 1m/5d at the first refresh"
+                        );
+                        placeholder_model("ether · pending 1m training")
+                    } else {
+                        let model = load_model(ticker, options)?;
+                        info!(
+                            "{ticker}: ether mode · checkpoint {} → {} on 1m candles",
+                            model.model_version, model.equation
+                        );
+                        model
+                    }
                 }
                 (None, false) => {
                     let model = load_model(ticker, options)?;
@@ -367,6 +389,7 @@ impl Runner {
             cost: options.cost,
             strategy: options.strategy,
             ether: options.ether,
+            ether_retrain: options.ether_retrain,
             ether_iterations: options.ether_iterations,
             ether_trained: false,
             bars: Vec::new(),
@@ -599,18 +622,27 @@ impl Runner {
             );
             return Ok(());
         }
-        if self.ether {
+        if self.ether && self.ether_retrain {
             self.ensure_ether_model(&data)?;
         }
-        if data.last_features_ts != Some(data.last_ts) {
-            warn!(
-                "{}: latest candle has no valid feature vector; skipping cycle",
-                self.ticker
-            );
+        let Some(feature_ts) = data.last_features_ts else {
+            warn!("{}: no valid feature vector yet", self.ticker);
             return Ok(());
+        };
+        if feature_ts != data.last_ts {
+            debug!(
+                "{}: trading the feature bar {} (latest candle {} has no features)",
+                self.ticker,
+                bar_iso(feature_ts),
+                bar_iso(data.last_ts)
+            );
         }
         self.update_guard(&data);
-        let bar = data.bars.last().ok_or("no completed candles")?;
+        let bar = data
+            .bars
+            .iter()
+            .find(|bar| bar.ts == feature_ts)
+            .ok_or("feature bar is missing from the candle list")?;
         let mut decision = decide(
             &self.state.model,
             &data.last_features,
@@ -1543,6 +1575,20 @@ mod tests {
         assert_eq!(safe_name("^GSPC"), "_GSPC");
         assert_eq!(safe_name("BRK-B"), "BRK-B");
         assert_eq!(safe_name("BTC-USD"), "BTC-USD");
+    }
+
+    #[test]
+    fn ether_uses_the_checkpoint_unless_retrain_is_requested() {
+        let options = parse_args(args(&["BTC-USD", "ether"])).unwrap();
+        assert!(options.ether);
+        assert!(!options.ether_retrain);
+
+        let options = parse_args(args(&["BTC-USD", "--ether", "--ether-retrain"])).unwrap();
+        assert!(options.ether_retrain);
+        assert_eq!(options.ether_iterations, 400);
+
+        assert!(parse_args(args(&["BTC-USD", "--ether-iterations", "10"])).is_err());
+        assert!(parse_args(args(&["BTC-USD", "--ether-retrain"])).is_err());
     }
 
     #[test]

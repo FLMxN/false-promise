@@ -38,7 +38,7 @@ Open-source quantitative finance research tool for NASDAQ via Yahoo Finance data
     - [Backtest](#backtest)
     - [Walk-forward](#walk-forward)
     - [Walk-forward guard](#walk-forward-guard)
-    - [Ether mode (model on the finest candles)](#ether-mode-model-on-the-finest-candles)
+    - [Ether mode (checkpoint on the finest candles)](#ether-mode-checkpoint-on-the-finest-candles)
     - [Strategy mode (finest candles)](#strategy-mode-finest-candles)
     - [Live dashboard](#live-dashboard)
 - [How it works](#how-it-works)
@@ -206,7 +206,9 @@ On Windows the wrapper does both steps and refreshes the model when it is missin
 | `--guard <days>` | off | Trade only while the walk-forward median stays positive |
 | `--guard-windows <n>` | `3` | How many latest windows the guard looks at |
 | `--strategy <spec>` | off | Trade 1-minute candles with a classic rule instead of a model |
-| `--ether` / `ether` | off | Trade the current model on 1-minute candles |
+| `--ether` / `ether` | off | Trade the checkpoint model on 1-minute candles |
+| `--ether-retrain` | off | Retrain on 1-minute candles before trading |
+| `--ether-iterations <n>` | `400` | Symbolic-regression budget for `--ether-retrain` |
 | `--once` | off | One cycle and exit |
 | `--reset` | off | Drop the saved demo account |
 | `--report` | off | Print the saved account and exit |
@@ -274,20 +276,18 @@ The guard prefers the out-of-sample tail (samples recorded after the checkpoint'
 cargo run --bin agent -- --serve 8080 --guard 7 --guard-windows 3 NQ=F
 ```
 
-#### Ether mode (model on the finest candles)
+#### Ether mode (checkpoint on the finest candles)
 
-The keyword `ether` (or `--ether`) trades the **smallest interval Yahoo offers — 1-minute candles over 5 days** — and, on every launch, **retrains the symbolic model on exactly that window** instead of reusing the checkpoint:
+The keyword `ether` (or `--ether`) trades the **frozen checkpoint** on the **smallest interval Yahoo offers — 1-minute candles over 5 days**. Nothing is retrained: the agent loads `checkpoints/<ticker>.json` and starts exactly like a normal run, only the market data changes:
 
 ```bash
-cargo run --bin agent -- ether NQ=F
-cargo run --bin agent -- --ether --serve 8080 NQ=F
+cargo run --bin agent -- ether BTC-USD
+cargo run --bin agent -- --ether --serve 8080 BTC-USD
 ```
 
-At the first refresh the agent fetches 5 days of 1-minute candles, rebuilds the 11 features and target, runs the Julia search with an explicit 1-minute annualization (`periods_per_year × minutes per training bar`), and adopts the resulting equation, feature bounds and `tanh` calibration for the rest of the process. Training takes minutes — the dashboard shows `ether · pending 1m training` until it lands, and the frozen model is written to `demo/<ticker>/ether/model.json` for inspection. Nothing from `checkpoints/<ticker>.json` is used in this mode, so no checkpoint needs to exist.
+A checkpoint exists first (`cargo run -- BTC-USD`), and its equation, feature bounds and `tanh` calibration are applied to the 1-minute features as-is. Because 1-minute volatility is roughly an order of magnitude smaller than on the training interval, ether mode defaults `--cost` to `0.00001` (0.1 bp) unless you pass one explicitly; with `--cost 0` the account trades on the sign of every forecast, which is handy for watching the mechanics. Accounts live in `demo/<ticker>/ether/`, `--poll` defaults to 60 s, and `--replay`/`--walkforward`/`--strategy` are rejected. The dashboard adds a `1m candles` badge to the model card.
 
-6000 one-minute samples make the full 1500-iteration search slow (~20 minutes), so ether mode defaults to `--ether-iterations 400` (roughly five minutes) and accepts any budget you prefer. Julia's progress output is suppressed during the retrain to keep the agent log readable.
-
-Because 1-minute volatility is roughly an order of magnitude smaller than on the training interval, ether mode defaults `--cost` to `0.00001` (0.1 bp) unless you pass one explicitly. Accounts live in `demo/<ticker>/ether/`, `--poll` defaults to 60 s, and `--replay`/`--walkforward`/`--strategy` are rejected. The dashboard adds a `1m candles` badge to the model card.
+`--ether-retrain` opts back into fitting the model from scratch on the 1-minute window fetched at the first refresh: the 11 features and target are rebuilt, Julia runs with an explicit 1-minute annualization (`periods_per_year × minutes per training bar`), and the resulting equation is written to `demo/<ticker>/ether/model.json`. The search budget comes from `--ether-iterations` (default 400, roughly five minutes; the full 1500 takes ~20 minutes on 6000 samples). This mode does not need a checkpoint. Like a normal run, an existing account keeps the model stored in its `state.json`; pass `--reset` to start over from the checkpoint.
 
 #### Strategy mode (finest candles)
 
@@ -376,6 +376,8 @@ For each candle with sufficient history, Rust calculates **11 features**, groupe
 | # | Feature | Description |
 |---:|---|---|
 | 6 | Relative volume | Volume divided by the mean of up to the preceding 20 candles |
+
+When the average volume is zero or unavailable — common on crypto 1-minute candles — the relative-volume feature falls back to `1.0` instead of dropping the candle, so the rest of the feature vector stays usable.
 | 7 | Five-candle mean return | Mean of the latest five close-to-close returns |
 | 8 | Five-candle volatility | Population standard deviation of those five returns |
 
