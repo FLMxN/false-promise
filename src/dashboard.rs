@@ -55,6 +55,8 @@ pub struct AccountView {
     pub raw_forecast: f64,
     pub candidate: f64,
     pub position: f64,
+    pub signal: f64,
+    pub leverage: f64,
     pub starting_balance: f64,
     pub equity: f64,
     pub mark: f64,
@@ -77,6 +79,7 @@ pub struct AccountView {
 #[derive(Clone, Default)]
 pub struct Hub {
     accounts: Arc<RwLock<BTreeMap<String, AccountView>>>,
+    levers: Arc<RwLock<BTreeMap<String, f64>>>,
 }
 
 impl Hub {
@@ -88,6 +91,30 @@ impl Hub {
         if let Ok(mut accounts) = self.accounts.write() {
             accounts.insert(view.ticker.clone(), view);
         }
+    }
+
+    /// Sets the leverage requested from the dashboard. The map is keyed by
+    /// ticker; the agent polls it once per cycle. The account snapshot is
+    /// updated immediately so the selector reflects the choice before the next
+    /// candle closes.
+    pub fn set_leverage(&self, ticker: &str, value: f64) {
+        let value = value.clamp(1.0, 10.0);
+        if let Ok(mut levers) = self.levers.write() {
+            levers.insert(ticker.to_string(), value);
+        }
+        if let Ok(mut accounts) = self.accounts.write() {
+            if let Some(account) = accounts.get_mut(ticker) {
+                account.leverage = value;
+            }
+        }
+    }
+
+    pub fn leverage(&self, ticker: &str) -> f64 {
+        self.levers
+            .read()
+            .ok()
+            .and_then(|levers| levers.get(ticker).copied())
+            .unwrap_or(1.0)
     }
 
     fn snapshot(&self) -> String {
@@ -122,19 +149,55 @@ async fn handle(mut stream: TcpStream, hub: Hub) -> std::io::Result<()> {
     let mut buffer = vec![0u8; 4096];
     let read = stream.read(&mut buffer).await?;
     let request = String::from_utf8_lossy(&buffer[..read]);
-    let path = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/");
+    let mut request_line = request.lines().next().unwrap_or("").split_whitespace();
+    let method = request_line.next().unwrap_or("GET");
+    let target = request_line.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
     let (status, content_type, body) = match path {
         "/" | "/index.html" => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
         "/api/state" => ("200 OK", "application/json", hub.snapshot()),
-        _ => ("404 Not Found", "text/plain; charset=utf-8", "not found".into()),
+        "/api/leverage" if method == "GET" || method == "POST" => {
+            let ticker = query_param(query, "ticker");
+            let value = query_param(query, "value").and_then(|value| value.parse::<f64>().ok());
+            match (ticker, value) {
+                (Some(ticker), Some(value))
+                    if value.is_finite() && (1.0..=10.0).contains(&value) =>
+                {
+                    hub.set_leverage(&ticker, value);
+                    log::info!("dashboard: leverage {ticker} → x{value:.0}");
+                    (
+                        "200 OK",
+                        "application/json",
+                        serde_json::json!({
+                            "ok": true,
+                            "ticker": ticker,
+                            "leverage": value.clamp(1.0, 10.0),
+                        })
+                        .to_string(),
+                    )
+                }
+                _ => (
+                    "400 Bad Request",
+                    "application/json",
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "ticker and value (1..=10) are required",
+                    })
+                    .to_string(),
+                ),
+            }
+        }
+        "/api/leverage" => (
+            "405 Method Not Allowed",
+            "application/json",
+            serde_json::json!({"ok": false, "error": "use GET or POST"}).to_string(),
+        ),
+        _ => (
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            "not found".into(),
+        ),
     };
 
     let head = format!(
@@ -145,6 +208,44 @@ async fn handle(mut stream: TcpStream, hub: Hub) -> std::io::Result<()> {
     stream.write_all(body.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (percent_decode(name) == key).then(|| percent_decode(value))
+    })
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                if let Some(byte) = hex {
+                    out.push(byte);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 const PAGE: &str = r##"<!doctype html>
@@ -231,10 +332,16 @@ const PAGE: &str = r##"<!doctype html>
     background: var(--text); transform: translateX(-50%); box-shadow: 0 0 10px rgba(232,238,247,.45);
   }
   .gauge .tick { position: absolute; top: 48px; font-size: 11px; color: var(--muted); transform: translateX(-50%); }
-  .readout { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 6px; }
+  .readout { display: grid; grid-template-columns: repeat(auto-fit, minmax(68px, 1fr)); gap: 10px; margin-top: 6px; }
   .readout div { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
   .readout span { display: block; color: var(--muted); font-size: 10px; letter-spacing: .1em; text-transform: uppercase; }
   .readout strong { font-variant-numeric: tabular-nums; font-size: 15px; font-weight: 600; }
+  select.lev {
+    background: transparent; color: var(--text); border: 0; outline: 0;
+    font: inherit; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums;
+    cursor: pointer; padding: 0;
+  }
+  select.lev option { background: var(--panel-2); color: var(--text); }
   .tape { max-height: 226px; overflow: auto; margin: 0; padding: 0; list-style: none; }
   .tape li {
     display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px dashed rgba(38,49,73,.7);
@@ -257,7 +364,7 @@ const PAGE: &str = r##"<!doctype html>
 </header>
 <main id="root"><div class="empty">Connecting to the agent…</div></main>
 <script>
-const state = { data: null, active: null, lastUpdate: 0, error: null };
+const state = { data: null, active: null, lastUpdate: 0, error: null, pause: false };
 const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 const pct = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : (v >= 0 ? '+' : '') + Number(v).toFixed(d) + '%';
 const cls = v => v > 0 ? 'up' : v < 0 ? 'down' : 'muted';
@@ -291,6 +398,8 @@ function render() {
     return;
   }
   state.active = a.ticker;
+  const lev = Math.max(1, Math.min(10, Math.round(a.leverage || 1)));
+  const base = Math.max(-1, Math.min(1, a.signal ?? (a.position / lev)));
   const ageSec = (Date.now() - Date.parse(a.updated_at)) / 1000;
   setPulse(!(ageSec <= a.stale_after));
   const gateHold = Math.abs(a.candidate - a.position) > 1e-9;
@@ -327,17 +436,19 @@ function render() {
         </div>
       </article>
       <article class="panel">
-        <h2>Position <span class="value">${a.mode === 'replay' ? 'backtest' : a.mode === 'strategy' ? 'target' : gateHold ? 'cost gate · hold' : 'applied'}</span></h2>
+        <h2>Position <span class="value">${a.mode === 'replay' ? 'backtest' : a.mode === 'strategy' ? 'target' : gateHold ? 'cost gate · hold' : 'applied'} · x${lev}</span></h2>
         <div class="gauge">
           <div class="track"></div><div class="center"></div>
-          <div class="needle" style="left:${50 + a.position * 50}%"></div>
-          <div class="tick" style="left:0%">short −1</div>
+          <div class="needle" style="left:${50 + base * 50}%"></div>
+          <div class="tick" style="left:0%">short −x${lev}</div>
           <div class="tick" style="left:50%">flat</div>
-          <div class="tick" style="left:100%">long +1</div>
+          <div class="tick" style="left:100%">long +x${lev}</div>
         </div>
         <div class="readout">
-          <div><span>position</span><strong class="${cls(a.position)}">${a.position >= 0 ? '+' : ''}${a.position.toFixed(3)}</strong></div>
-          <div><span>candidate</span><strong>${a.candidate >= 0 ? '+' : ''}${a.candidate.toFixed(3)}</strong></div>
+          <div><span>signal</span><strong class="${cls(base)}">${base >= 0 ? '+' : ''}${base.toFixed(3)}</strong></div>
+          <div><span>exposure</span><strong class="${cls(a.position)}">${a.position >= 0 ? '+' : ''}${a.position.toFixed(3)}</strong></div>
+          <div><span>leverage</span><strong>${levOptions(lev, a.mode === 'replay')}</strong></div>
+          <div><span>target</span><strong>${a.candidate >= 0 ? '+' : ''}${a.candidate.toFixed(3)}</strong></div>
           <div><span>forecast/candle</span><strong class="${cls(a.raw_forecast)}">${(a.raw_forecast * 100).toFixed(4)}%</strong></div>
         </div>
       </article>
@@ -364,6 +475,33 @@ function render() {
   </section>`;
   drawCandles(a.bars);
   drawEquity(a.equity_curve, a.starting_balance);
+  const levSelect = document.getElementById('lev');
+  if (levSelect) {
+    levSelect.addEventListener('focus', () => { state.pause = true; });
+    levSelect.addEventListener('blur', () => { state.pause = false; });
+    levSelect.addEventListener('change', e => setLeverage(e.target.value));
+  }
+}
+
+function levOptions(current, disabled) {
+  const options = [];
+  for (let i = 1; i <= 10; i++) {
+    options.push(`<option value="${i}" ${i === current ? 'selected' : ''}>x${i}</option>`);
+  }
+  return `<select class="lev" id="lev" ${disabled ? 'disabled' : ''}>${options.join('')}</select>`;
+}
+
+async function setLeverage(value) {
+  const accounts = state.data ? state.data.accounts : [];
+  const a = accounts.find(x => x.ticker === state.active) || accounts[0];
+  if (!a) return;
+  state.pause = false;
+  try {
+    await fetch('/api/leverage?ticker=' + encodeURIComponent(a.ticker) + '&value=' + encodeURIComponent(value), { method: 'POST', cache: 'no-store' });
+  } catch (e) {
+    console.error(e);
+  }
+  poll();
 }
 
 function fit(canvas, cssHeight) {
@@ -485,10 +623,10 @@ async function poll() {
     state.data = await response.json();
     state.lastUpdate = Date.now();
     state.error = null;
-    render();
+    if (!state.pause) render();
   } catch (e) {
     state.error = String(e && e.message || e);
-    render();
+    if (!state.pause) render();
   }
 }
 poll();
@@ -519,6 +657,8 @@ mod tests {
             raw_forecast: 0.001,
             candidate: -0.2,
             position: 0.0,
+            signal: 0.0,
+            leverage: 1.0,
             starting_balance: 1000.0,
             equity: 1010.0,
             mark: 1010.0,
@@ -583,6 +723,30 @@ mod tests {
         assert!(PAGE.contains("id=\"candles\""));
         assert!(PAGE.contains("id=\"equity\""));
         assert!(PAGE.contains("/api/state"));
+        assert!(PAGE.contains("/api/leverage"));
+        assert!(PAGE.contains("class=\"lev\""));
         assert!(PAGE.contains("Bar tape"));
+    }
+
+    #[test]
+    fn leverage_round_trips_and_clamps() {
+        let hub = Hub::new();
+        hub.publish(account());
+        assert_eq!(hub.leverage("TEST"), 1.0);
+        hub.set_leverage("TEST", 5.0);
+        assert_eq!(hub.leverage("TEST"), 5.0);
+        let value: serde_json::Value = serde_json::from_str(&hub.snapshot()).unwrap();
+        assert_eq!(value["accounts"][0]["leverage"], 5.0);
+        hub.set_leverage("TEST", 42.0);
+        assert_eq!(hub.leverage("TEST"), 10.0);
+    }
+
+    #[test]
+    fn query_params_are_decoded() {
+        let query = "ticker=NQ%3DF&value=4";
+        assert_eq!(query_param(query, "ticker").as_deref(), Some("NQ=F"));
+        assert_eq!(query_param(query, "value").as_deref(), Some("4"));
+        assert_eq!(percent_decode("BTC%2DUSD"), "BTC-USD");
+        assert_eq!(percent_decode("a+b"), "a b");
     }
 }

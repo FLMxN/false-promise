@@ -318,6 +318,8 @@ cargo run --bin agent -- --serve 8080 AAPL
 
 It shows completed candles with volume, a bar tape, the account value and equity curve, the position gauge (candidate vs. applied position, so the cost gate is visible), the frozen equation with INS/OOS Sharpe badges, and the agent tape of recent decisions. The page polls `/api/state`; the server binds `127.0.0.1` only, so nothing is exposed to the network.
 
+The Position panel also has a **leverage selector x1–x10**. It multiplies the model signal into an exposure: `exposure = signal × leverage`, so `signal = +0.4` at x5 is a 200% long position. The gauge keeps showing the signal in `[-1, +1]`; the `exposure` readout shows the levered position. Changing leverage immediately rescales the open position at the latest price (turnover is charged at the configured `--cost`), saves the choice in `state.json`, and logs the resize in the agent tape. Replay accounts keep the selector disabled.
+
 Account state lives in `demo/<ticker>/`:
 
 - `state.json` — model snapshot, equity, position, peak equity, fees, counters.

@@ -151,6 +151,7 @@ pub fn decide(
     features: &[f64],
     previous_position: f64,
     cost_rate: f64,
+    leverage: f64,
 ) -> Result<Decision, String> {
     if features.len() != N_FEATS {
         return Err(format!(
@@ -158,9 +159,10 @@ pub fn decide(
             features.len()
         ));
     }
+    let leverage = leverage.clamp(1.0, 10.0);
     let prediction = model.predict(features)?;
     let raw_forecast = prediction * features[SCALE_FEATURE_INDEX];
-    let candidate = model.position(prediction);
+    let candidate = leverage * model.position(prediction);
 
     // Mirrors Julia's cost_weighted gate: only move when the forecast incremental
     // return covers the turnover cost.
@@ -304,8 +306,8 @@ pub fn replay(
 
     let sharpe = if returns.len() > 2 {
         let mean = returns.iter().sum::<f64>() / returns.len() as f64;
-        let variance = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>()
-            / (returns.len() - 1) as f64;
+        let variance =
+            returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (returns.len() - 1) as f64;
         let std = variance.sqrt();
         match crate::periods_per_year(asset_type) {
             Some(periods) if std > 0.0 => mean / std * periods.sqrt(),
@@ -508,6 +510,10 @@ fn replay_window(
     }
 }
 
+fn unit_leverage() -> f64 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaperState {
     pub ticker: String,
@@ -516,7 +522,11 @@ pub struct PaperState {
     pub starting_balance: f64,
     pub equity: f64,
     pub peak_equity: f64,
+    /// Exposure as a fraction of equity, already multiplied by `leverage`.
     pub position: f64,
+    /// Dashboard leverage multiplier (1..=10) applied to the model signal.
+    #[serde(default = "unit_leverage")]
+    pub leverage: f64,
     pub last_bar_ts: Option<i64>,
     /// Equity is marked from this price: the last candle close, or the price of
     /// the last fill when a rebalance happened mid-candle.
@@ -543,6 +553,7 @@ impl PaperState {
             equity: balance,
             peak_equity: balance,
             position: 0.0,
+            leverage: 1.0,
             last_bar_ts: None,
             last_close: None,
             bar_close: None,
@@ -666,7 +677,7 @@ mod tests {
     #[test]
     fn decision_matches_equation_and_tanh_calibration() {
         let model = model();
-        let decision = decide(&model, &features(), 0.0, COST_RATE).unwrap();
+        let decision = decide(&model, &features(), 0.0, COST_RATE, 1.0).unwrap();
         let prediction = model.predict(&features()).unwrap();
         assert!((decision.prediction - prediction).abs() < 1e-12);
         assert!((decision.candidate - model.position(prediction)).abs() < 1e-12);
@@ -684,9 +695,17 @@ mod tests {
         flat[8] = 0.0;
         flat[2] = 0.0;
         flat[3] = 0.0;
-        let decision = decide(&model, &flat, 0.25, COST_RATE).unwrap();
+        let decision = decide(&model, &flat, 0.25, COST_RATE, 1.0).unwrap();
         assert_eq!(decision.position, 0.25);
         assert!(!decision.changed);
+    }
+
+    #[test]
+    fn leverage_scales_the_target_exposure() {
+        let model = model();
+        let decision = decide(&model, &features(), 0.0, 0.0, 4.0).unwrap();
+        let base = model.position(model.predict(&features()).unwrap());
+        assert!((decision.candidate - 4.0 * base).abs() < 1e-12);
     }
 
     #[test]
@@ -751,7 +770,8 @@ mod tests {
     }
 
     #[test]
-    fn stale_bar_does_not_rewind_the_account() {        let now = "2026-12-09T00:00:00Z";
+    fn stale_bar_does_not_rewind_the_account() {
+        let now = "2026-12-09T00:00:00Z";
         let mut state = PaperState::new("TEST", 1000.0, model(), now);
         assert!(state.settle_to(7200, 100.0));
         state.position = 1.0;
@@ -809,7 +829,12 @@ mod tests {
         }
     }
 
-    fn replay_inputs(n: usize, feature: f64, scale: f64, ret: f64) -> (Vec<Vec<f64>>, Vec<f64>, Vec<f64>, Vec<i64>) {
+    fn replay_inputs(
+        n: usize,
+        feature: f64,
+        scale: f64,
+        ret: f64,
+    ) -> (Vec<Vec<f64>>, Vec<f64>, Vec<f64>, Vec<i64>) {
         let features = vec![vec![feature; N_FEATS]; n];
         let scaled = vec![ret / scale; n];
         let scales = vec![scale; n];
@@ -863,8 +888,19 @@ mod tests {
         features[0][0] = 0.8;
         let scaled = vec![0.1, -0.2, -0.2, -0.2, 0.1, 0.1];
         let scales = vec![0.01; n];
-        let ts: Vec<i64> = (0..n as i64).map(|i| 1_700_000_000 + i * 86_400 / 2).collect();
-        let report = replay(&replay_model("x1"), &features, &scaled, &scales, &ts, 0.0, 1000.0, "stock");
+        let ts: Vec<i64> = (0..n as i64)
+            .map(|i| 1_700_000_000 + i * 86_400 / 2)
+            .collect();
+        let report = replay(
+            &replay_model("x1"),
+            &features,
+            &scaled,
+            &scales,
+            &ts,
+            0.0,
+            1000.0,
+            "stock",
+        );
         assert!(report.max_drawdown > 0.0);
         assert!((report.days - 2.5).abs() < 1e-9);
         assert!(report.sharpe.is_finite());

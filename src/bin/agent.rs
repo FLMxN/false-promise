@@ -4,7 +4,6 @@ use quant::dashboard::{AccountView, BarView, Hub, LogView, PointView, serve};
 use quant::paper::{COST_RATE, Decision, ModelSnapshot, PaperState, decide};
 use quant::strategy::Strategy;
 use quant::{Checkpoint, asset_interval_duration, asset_type, fetch, fetch_candles, fetch_price};
-use yfinance_rs::{Interval, Range};
 use std::{
     error::Error,
     fs,
@@ -12,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use yfinance_rs::{Interval, Range};
 
 const USAGE: &str = "\
 False Promise demo agent — trades a frozen checkpoint with simulated money.
@@ -219,7 +219,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
         return Err("--guard validates model checkpoints; drop it in strategy mode".into());
     }
     if options.strategy.is_some() && options.ether {
-        return Err("--ether trades the checkpoint model; combine it with --strategy only by dropping one".into());
+        return Err(
+            "--ether trades the checkpoint model; combine it with --strategy only by dropping one"
+                .into(),
+        );
     }
     if options.ether && (options.replay.is_some() || options.walkforward.is_some()) {
         return Err("--ether runs live on 1-minute candles; drop --replay/--walkforward".into());
@@ -241,7 +244,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, String> {
 fn safe_name(ticker: &str) -> String {
     ticker
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -257,7 +266,10 @@ fn bar_iso(ts: i64) -> String {
 
 fn append_csv(path: &Path, header: &str, row: &str) -> std::io::Result<()> {
     let needs_header = !path.exists() || fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
-    let mut file = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     if needs_header {
         writeln!(file, "{header}")?;
     }
@@ -311,7 +323,7 @@ impl Runner {
         }
 
         let expected_label = options.strategy.as_ref().map(|strategy| strategy.label());
-        let state = if state_path.exists() {
+        let mut state = if state_path.exists() {
             let state: PaperState = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
             if let Some(label) = &expected_label {
                 if state.model.equation != *label {
@@ -338,9 +350,7 @@ impl Runner {
             let model = match (&options.strategy, options.ether) {
                 (Some(strategy), _) => {
                     let label = strategy.label();
-                    info!(
-                        "{ticker}: strategy mode · {label} · 1m candles, no checkpoint involved"
-                    );
+                    info!("{ticker}: strategy mode · {label} · 1m candles, no checkpoint involved");
                     strategy_model(&label)
                 }
                 (None, true) => {
@@ -361,7 +371,8 @@ impl Runner {
                 (None, false) => {
                     let model = load_model(ticker, options)?;
                     info!(
-                        "{ticker}: frozen model {} → {}", model.model_version, model.equation
+                        "{ticker}: frozen model {} → {}",
+                        model.model_version, model.equation
                     );
                     info!(
                         "{ticker}: trained on {} samples, last bar {}, INS Sharpe {:.4}, OOS Sharpe {:.4}",
@@ -379,6 +390,11 @@ impl Runner {
             );
             PaperState::new(ticker, options.balance, model, &now_iso())
         };
+
+        state.leverage = state.leverage.clamp(1.0, 10.0);
+        if state.leverage != 1.0 {
+            info!("{ticker}: leverage restored at x{:.0}", state.leverage);
+        }
 
         let curve = load_equity_curve(&dir);
         let live_price = state.live_price;
@@ -446,6 +462,85 @@ impl Runner {
         Ok(())
     }
 
+    /// Applies a leverage change from the dashboard. The exposure is rescaled
+    /// immediately at the latest price and the turnover is charged at `cost`,
+    /// so risk changes are never blocked by the signal gate.
+    fn set_leverage(&mut self, requested: f64) {
+        let requested = requested.clamp(1.0, 10.0);
+        let previous_leverage = self.state.leverage.clamp(1.0, 10.0);
+        if (requested - previous_leverage).abs() < 1e-9 {
+            return;
+        }
+        let now = now_iso();
+        let previous = self.state.position;
+        let target = (previous / previous_leverage * requested).clamp(-requested, requested);
+
+        if (target - previous).abs() > 1e-12 {
+            let Some(price) = self.state.mark_price() else {
+                warn!(
+                    "{}: leverage x{previous_leverage:.0} → x{requested:.0} deferred; no price to resize yet",
+                    self.ticker
+                );
+                return;
+            };
+            self.state.leverage = requested;
+            let fee = quant::paper::trade_fee(target - previous, self.state.equity, self.cost);
+            let decision = Decision {
+                prediction: self
+                    .decision
+                    .as_ref()
+                    .map(|decision| decision.prediction)
+                    .unwrap_or(0.0),
+                raw_forecast: 0.0,
+                candidate: target,
+                position: target,
+                changed: true,
+            };
+            self.state.rebalance(&decision, self.cost, price, &now);
+            self.decision = Some(decision);
+            let row = format!(
+                "{},{},{:.4},{:+.4},{:.5},{:.2},{:.2}",
+                now,
+                self.state.last_bar_ts.unwrap_or(0),
+                previous,
+                target,
+                price,
+                self.state.equity,
+                fee
+            );
+            if let Err(error) = append_csv(
+                &self.dir.join("trades.csv"),
+                "ts_utc,bar_ts,from,to,price,equity,fee",
+                &row,
+            ) {
+                warn!("{}: could not append leverage trade: {error}", self.ticker);
+            }
+            info!(
+                "{}: leverage x{previous_leverage:.0} → x{requested:.0} · fill {:+.3} → {:+.3} at {:.2} · equity ${:.2}",
+                self.ticker, previous, target, price, self.state.equity
+            );
+            self.push_log(
+                now.clone(),
+                format!(
+                    "leverage x{previous_leverage:.0} → x{requested:.0} · fill {previous:+.3} → {target:+.3}"
+                ),
+            );
+        } else {
+            self.state.leverage = requested;
+            info!(
+                "{}: leverage x{previous_leverage:.0} → x{requested:.0} (no exposure to resize)",
+                self.ticker
+            );
+            self.push_log(
+                now,
+                format!("leverage x{previous_leverage:.0} → x{requested:.0}"),
+            );
+        }
+        if let Err(error) = self.save() {
+            warn!("{}: could not save leverage change: {error}", self.ticker);
+        }
+    }
+
     fn report(&self) {
         let state = &self.state;
         let mark = state
@@ -471,8 +566,9 @@ impl Runner {
             state.pnl_pct(mark)
         );
         println!(
-            "  position   {:+.3} at close {:.5}",
+            "  position   {:+.3} (leverage x{:.0}) at close {:.5}",
             state.position,
+            state.leverage,
             state.last_close.unwrap_or(f64::NAN)
         );
         println!(
@@ -564,7 +660,7 @@ impl Runner {
                     "1m history timed out after {}s",
                     self.history_timeout.as_secs()
                 )
-                .into())
+                .into());
             }
         };
         let mut dataset = quant::build_dataset(&bars);
@@ -591,7 +687,7 @@ impl Runner {
                         "history request timed out after {}s",
                         self.history_timeout.as_secs()
                     )
-                    .into())
+                    .into());
                 }
             }
         };
@@ -648,6 +744,7 @@ impl Runner {
             &data.last_features,
             self.state.position,
             self.cost,
+            self.state.leverage,
         )?;
         let model_candidate = decision.candidate;
         if self.guard.is_some_and(|guard| !guard.ok) {
@@ -719,7 +816,7 @@ impl Runner {
                     "1m history timed out after {}s",
                     self.history_timeout.as_secs()
                 )
-                .into())
+                .into());
             }
         };
         if let Some(price) = last_price {
@@ -745,7 +842,8 @@ impl Runner {
             warn!("{}: no completed 1-minute candles", self.ticker);
             return Ok(());
         };
-        let Some(target) = strategy.target(&bars, self.state.position) else {
+        let base_position = self.state.position / self.state.leverage.max(1.0);
+        let Some(target) = strategy.target(&bars, base_position) else {
             debug!(
                 "{}: {} warming up on {} candles",
                 self.ticker,
@@ -755,6 +853,8 @@ impl Runner {
             self.state.updated_at = now_iso();
             return Ok(());
         };
+        let target =
+            (target * self.state.leverage).clamp(-self.state.leverage, self.state.leverage);
         let decision = Decision {
             prediction: target,
             raw_forecast: 0.0,
@@ -790,8 +890,8 @@ impl Runner {
             return Ok(());
         }
         let asset = asset_type(&self.ticker);
-        let annualization =
-            quant::periods_per_year(asset).map(|bars| bars * quant::asset_interval_minutes(&self.ticker));
+        let annualization = quant::periods_per_year(asset)
+            .map(|bars| bars * quant::asset_interval_minutes(&self.ticker));
         info!(
             "{}: ether training on {} samples ({} → {}), annualization {:?}",
             self.ticker,
@@ -889,20 +989,11 @@ impl Runner {
             &equity_row,
         )?;
         if decision.changed {
-            let fee = quant::paper::trade_fee(
-                decision.position - previous,
-                self.state.equity,
-                self.cost,
-            );
+            let fee =
+                quant::paper::trade_fee(decision.position - previous, self.state.equity, self.cost);
             let trade_row = format!(
                 "{},{},{:.4},{:+.4},{:.5},{:.2},{:.2}",
-                now,
-                bar_ts,
-                previous,
-                decision.position,
-                close,
-                self.state.equity,
-                fee
+                now, bar_ts, previous, decision.position, close, self.state.equity, fee
             );
             append_csv(
                 &self.dir.join("trades.csv"),
@@ -983,6 +1074,8 @@ impl Runner {
             raw_forecast: decision.map(|d| d.raw_forecast).unwrap_or(0.0),
             candidate: decision.map(|d| d.candidate).unwrap_or(state.position),
             position: state.position,
+            signal: state.position / state.leverage.max(1.0),
+            leverage: state.leverage,
             starting_balance: state.starting_balance,
             equity: mark,
             mark,
@@ -1133,7 +1226,8 @@ async fn run_replay(
     Ok(replay_view(ticker, &model, &report, &data))
 }
 
-fn write_replay(ticker: &str, report: &quant::paper::ReplayReport) -> std::io::Result<()> {    let dir = PathBuf::from("demo").join(safe_name(ticker)).join("replay");
+fn write_replay(ticker: &str, report: &quant::paper::ReplayReport) -> std::io::Result<()> {
+    let dir = PathBuf::from("demo").join(safe_name(ticker)).join("replay");
     fs::create_dir_all(&dir)?;
     let mut trades = fs::File::create(dir.join("trades.csv"))?;
     writeln!(trades, "ts_utc,bar_ts,from,to,equity")?;
@@ -1228,6 +1322,8 @@ fn replay_view(
         raw_forecast: report.last_raw,
         candidate: report.last_candidate,
         position: report.ending_position,
+        signal: report.ending_position,
+        leverage: 1.0,
         starting_balance: report.starting_balance,
         equity: report.ending_equity,
         mark: report.ending_equity,
@@ -1346,10 +1442,7 @@ async fn run_walkforward(
     Ok(Some(replay_view(ticker, &model, &report, &data)))
 }
 
-fn write_walkforward(
-    ticker: &str,
-    windows: &[quant::paper::WalkWindow],
-) -> std::io::Result<()> {
+fn write_walkforward(ticker: &str, windows: &[quant::paper::WalkWindow]) -> std::io::Result<()> {
     let dir = PathBuf::from("demo").join(safe_name(ticker));
     fs::create_dir_all(&dir)?;
     let mut file = fs::File::create(dir.join("walkforward.csv"))?;
@@ -1389,9 +1482,11 @@ fn poll_period(ticker: &str, options: &Options) -> Duration {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let debug = std::env::args().any(|arg| arg == "--debug");
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or(if debug { "debug" } else { "info" }),
-    )
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(if debug {
+        "debug"
+    } else {
+        "info"
+    }))
     .init();
 
     let options = match parse_args(std::env::args().skip(1)) {
@@ -1482,15 +1577,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         });
     }
     for runner in &runners {
+        hub.set_leverage(&runner.ticker, runner.state.leverage);
         hub.publish(runner.view());
     }
 
     let mut cycle: u64 = 0;
-    let limit = if options.once { Some(1) } else { options.cycles };
+    let limit = if options.once {
+        Some(1)
+    } else {
+        options.cycles
+    };
     loop {
         cycle += 1;
         for runner in runners.iter_mut() {
             runner.poll_price().await;
+            runner.set_leverage(hub.leverage(&runner.ticker));
             if runner.history_due() {
                 if let Err(e) = runner.refresh_history().await {
                     warn!("{}: history refresh failed: {e}", runner.ticker);
@@ -1542,7 +1643,15 @@ mod tests {
     #[test]
     fn parses_tickers_and_options() {
         let options = parse_args(args(&[
-            "AAPL", "BTC-USD", "--balance", "2500", "--poll", "30", "--tick", "15", "--once",
+            "AAPL",
+            "BTC-USD",
+            "--balance",
+            "2500",
+            "--poll",
+            "30",
+            "--tick",
+            "15",
+            "--once",
         ]))
         .unwrap();
         assert_eq!(options.tickers, vec!["AAPL", "BTC-USD"]);
